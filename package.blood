@@ -1,7 +1,0 @@
-Package {
-    name: "switchyard"
-    version: "1.0.0"
-    entry: "switchyard.main"
-    deps: [Dep { name: "verify", source: .Blood }]
-    ffi: Ffi { symbols: ["yard_run", "yard_pick", "yard_tickets"] }
-}
