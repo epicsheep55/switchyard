@@ -60,7 +60,7 @@ The implementation builds a table of allowed train bits and runs the invariant *
 
 [Schedule selection](../schedule.blood) sorts sibling moves by train ID. Each successor contributes a contiguous interval of ordinals whose length is its suffix count for the requested outcome. Subtract whole intervals until the ordinal falls inside one. The selector never materializes the preceding schedules. Building its index costs O(V) after exploration at the fixed bound. A walk then examines at most four candidates per step.
 
-The UI’s numbers are one-based. CLI and ABI ordinals and actor IDs are zero-based. The [last conflict in the largest case](https://epicsheep55.github.io/switchyard/#v1/4/5/0/3211111133330000/16) has CLI ordinal `1143911`.
+The schedule picker numbers its choices from one. The CLI `--rank` argument and Wasm ordinals start at zero. Human-facing train and buyer labels start at one in both the CLI and the browser. JSON traces, replay tokens and ABI actor IDs start at zero. The [last conflict in the largest case](https://epicsheep55.github.io/switchyard/#v1/4/5/0/3211111133330000/16) has CLI ordinal `1143911`.
 
 ## Ticket office
 

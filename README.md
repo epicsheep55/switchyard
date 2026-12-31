@@ -90,6 +90,13 @@ Use `.\switchyard.exe` on Windows. CLI ranks start at zero. The browser numbers 
 
 With Python 3.11+ and Chrome installed, run `npm run verify:all` for the complete suite. See the [development guide](docs/development.md) for prerequisites and overrides.
 
+| Check | Reference run on Windows x64 |
+| --- | --- |
+| Blood 0.0.28 | Zero lint findings. The same 20 tests passed on the VM and native targets. |
+| Node.js | 58 tests passed with native parity enabled. |
+| Python and SQLite | 11 tests passed, including all six last-seat orders against both implementations. |
+| Chrome | Desktop walkthrough, ten viewport sizes, mobile ticket replay, export validation and fallback without WebGL passed. |
+
 - Blood tests run on the VM and native backends. They include a deliberately shallow search, a known faulty controller and an inverse check of schedule ranks.
 - An [independent oracle](tests/oracle.test.mjs) enumerates even unreachable phase tuples. It checks the Wasm report against a separate implementation and compares all 24 native reports with Wasm.
 - A [full history walk](tests/histories.test.mjs) visits 16,769,313 prefixes, including 3,935,177 terminal histories. It verifies that a path survives the guard exactly when it completes.

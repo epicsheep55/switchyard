@@ -33,7 +33,14 @@ python examples/ticket_office.py --saved --all --gate atomic
 python -m unittest discover -s tests -p test_last_seat.py
 ```
 
-The last command tests **all six** two-buyer orders with one seat. Each order runs twice with a fresh database per implementation. Both serial orders pass on the original SQL. All four orders where both buyers read first oversell on the original SQL. The conditional write rejects the second buyer in all six cases.
+The last command tests **all six** two-buyer orders with one seat, using a fresh database per order and implementation. In the two serial orders the later buyer already sees zero, so both implementations decline before attempting an update. In the other four orders both buyers read first. The original query then oversells. The conditional update changes zero rows for the second reservation. The fixed implementation issues exactly one ticket in all six orders.
+
+| Buyer order | Original tickets | Fixed tickets | Last reservation in the fixed version |
+| --- | ---: | ---: | --- |
+| `AABB`, `BBAA` | 1 | 1 | Declined on a zero reading |
+| `ABAB`, `ABBA`, `BAAB`, `BABA` | 2 | 1 | Declined on a zero row count |
+
+The first occurrence of a letter is a read. The second is a booking attempt. See the [six-order executable test](../tests/test_last_seat.py).
 
 ## Bring a trace from the browser
 
