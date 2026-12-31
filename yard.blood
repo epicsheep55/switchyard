@@ -1,0 +1,152 @@
+namespace switchyard
+
+/// Policy bits represent independent omissions. 0 enables every safeguard.
+priv const STALE: u64 = 1
+priv const SPLIT: u64 = 2
+priv const EARLY: u64 = 4
+
+/// Two to four trains. Each direction dispatches in timetable order.
+@derive(Copy)
+priv struct Line {
+    priv trains: u64,
+    priv mask: u64,
+}
+
+/// A base-seven key uses one digit per train. The initial state is zero.
+/// The largest key is 6666 in base seven, i.e. 2400 in decimal.
+@derive(Copy, Eq, Hash)
+priv struct State { priv key: u64 }
+
+priv fn unit(train: u64) -> u64 {
+    match train { 0 => 1, 1 => 7, 2 => 49, _ => 343 }
+}
+
+priv fn State.phase(s: State, train: u64) -> u64 {
+    (s.key / unit(train)) % 7
+}
+
+priv fn Line.done(m: Line, s: State) -> bool {
+    s.key == 7 * unit(m.trains - 1) - 1
+}
+
+/// Ownership is deliberately separate from actual occupation. A bad policy
+/// can release a lock while the rear of a train is still on the bridge.
+@derive(Copy)
+priv struct Signal {
+    priv west: u64 = 0,
+    priv east: u64 = 0,
+    priv aboard: u64 = 0,
+}
+
+priv fn Line.signals(m: Line, s: State) -> Signal {
+    let track = Signal {}
+    for i in 0..m.trains {
+        let p = s.phase(i)
+        let bit = 1u64 << i
+        if p == 4 || p == 5 { track.aboard |= bit }
+        if p == 3 || p == 4 || (p == 5 && (m.mask & EARLY) == 0) {
+            track.west |= bit
+            track.east |= bit
+        } else if (m.mask & SPLIT) != 0 && (p == 1 || p == 2) {
+            if i % 2 == 0 { track.west |= bit } else { track.east |= bit }
+        }
+    }
+    track
+}
+
+priv fn Signal.conflict(track: Signal) -> bool { track.aboard.popcount() > 1 }
+
+/// A train is the action. Its current phase determines the unique next event.
+/// No timer or implicit wait can advance a train behind the dispatcher's back.
+priv fn Line.allows(m: Line, s: State, track: Signal, i: u64) -> bool {
+    if i >= m.trains || track.conflict() { return false }
+    let p = s.phase(i)
+    let turn = i < 2 || s.phase(i - 2) == 6
+    let own = 1u64 << i
+    let free = ((track.west | track.east) | own) == own
+    match p {
+        0 => {
+            let near = if i % 2 == 0 { track.west } else { track.east }
+            (m.mask & SPLIT) == 0 || (turn && near == 0)
+        },
+        1 => turn && free,
+        2 => (m.mask & STALE) != 0 || free,
+        3 | 4 | 5 => true,
+        _ => false,
+    }
+}
+
+priv fn Line.advance(m: Line, s: State, a: u64) -> Option<State> {
+    if !m.allows(s, m.signals(s), a) { return .None }
+    .Some(State { key: s.key + unit(a) })
+}
+
+/// The same enabled moves and transition are used in both verification passes.
+/// The first checks the invariant. The second retains *every* terminal outcome
+/// for the dispatcher, instead of truncating exploration at the first failure.
+priv struct Machine {
+    priv line: Line,
+    priv enforce: bool,
+    /// Empty for the ordinary controller. For the synthesized supervisor each
+    /// bit permits one train to advance from this base-seven state.
+    priv permit: Vec<u64> = [],
+}
+
+priv fn Machine.admits(m: Machine, s: State, i: u64) -> bool {
+    i < m.line.trains && (m.permit.len() == 0 || (m.permit[s.key] & (1u64 << i)) != 0)
+}
+
+impl verify.Model<State, u64> for Machine {
+    fn init(_m: Self, mut out: Vec<State>) { out.push(State { key: 0 }) }
+    fn actions(m: Self, s: State, mut out: Vec<u64>) {
+        let track = m.line.signals(s)
+        for i in 0..m.line.trains {
+            if m.admits(s, i) && m.line.allows(s, track, i) { out.push(i) }
+        }
+    }
+    fn step(m: Self, s: State, a: u64) -> Option<State> {
+        if !m.admits(s, a) { return .None }
+        m.line.advance(s, a)
+    }
+    fn check(m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        if m.enforce && m.line.signals(s).conflict() {
+            broken.push(verify.FailureId.invariant("exclusive", .Custom("double_occupancy")))
+        }
+    }
+}
+
+@derive(Copy)
+priv enum Goal { Arrived }
+@derive(Copy, Eq)
+priv enum Law { NoFairness }
+
+impl verify.Temporal<State, u64, Goal, Law> for Machine {
+    fn holds(m: Self, _p: Goal, s: State) -> bool { m.line.done(s) }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Goal>>, mut _fair: Vec<verify.Fairness<Law>>) {
+        props.push(.Eventually { pred: .Arrived })
+    }
+}
+
+priv fn describe(m: Line, s: State) -> Node {
+    let track = m.signals(s)
+    let phases: Vec<u64> = []
+    let next: Vec<i64> = []
+    let open = false
+    for i in 0..m.trains {
+        phases.push(s.phase(i))
+        if m.advance(s, i) is .Some(dst) {
+            open = true
+            next.push(dst.key.to_i64())
+        } else {
+            next.push(-1)
+        }
+    }
+    let status = if track.conflict() { "conflict" }
+        else if m.done(s) { "complete" }
+        else if open { "open" }
+        else { "deadlock" }
+    Node {
+        id: s.key, phase: phases, next, status,
+        west: track.west, east: track.east, aboard: track.aboard,
+    }
+}

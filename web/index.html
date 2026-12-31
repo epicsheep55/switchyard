@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; font-src data:; img-src data: blob:; media-src blob:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="theme-color" content="#13272d">
+<title>Switchyard · Concurrency lab in Blood</title>
+<meta name="description" content="Can two buyers get the last seat? Explore a race in a miniature railway, replay it against SQLite and test the repair. Built with Blood and WebAssembly.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Switchyard · Find a race, replay it, test the fix">
+<meta property="og:description" content="Two trains, one bridge. Two buyers, one seat. Explore the order of events that breaks each system.">
+<meta property="og:url" content="https://epicsheep55.github.io/switchyard/">
+<meta property="og:image" content="https://epicsheep55.github.io/switchyard/preview.png">
+<meta property="og:image:width" content="1440">
+<meta property="og:image:height" content="900">
+<meta property="og:image:alt" content="Two trains meet on a bridge as Switchyard highlights the shortest conflict.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="data:image/svg+xml;base64,__MARK__">
+<style>__STYLE__</style>
+</head>
+<body>
+<header class="bar">
+  <div class="identity"><img src="data:image/svg+xml;base64,__MARK__" width="37" height="37" alt=""><strong>Switchyard</strong></div>
+  <nav aria-label="Lab tools">
+    <button id="sim" aria-current="page"><i data-icon="simulate"></i><span class="full">Simulator</span><span class="short">Yard</span></button>
+    <button id="tickets"><i data-icon="ticket"></i><span class="full">Ticket office</span><span class="short">Tickets</span></button>
+    <button id="graph"><i data-icon="graph"></i><span class="full">State graph</span><span class="short">Graph</span></button>
+    <button id="matrix"><i data-icon="table"></i>Compare<span class="wide"> policies</span></button>
+  </nav>
+  <div class="bar-actions">
+    <button id="engine" aria-label="Blood WASM engine details"><span class="led"></span>Blood <span class="mono">WASM</span></button>
+    <button class="square" id="help" title="Quick guide (?)" aria-label="Quick guide"><i data-icon="guide"></i></button>
+    <a class="square" aria-label="View source on GitHub" href="https://github.com/epicsheep55/switchyard" target="_blank" rel="noopener noreferrer" title="Source on GitHub"><i data-icon="github"></i></a>
+  </div>
+</header>
+<main>
+  <section id="studio" aria-label="Railway simulator">
+    <div id="stage" data-view="yard">
+      <canvas id="yard" aria-label="Interactive alpine railway. Drag to orbit, shift-drag to pan, use the zoom controls."></canvas>
+      <div id="floorplan" hidden></div>
+      <div id="labels" aria-label="Follow a train"></div>
+      <div class="stage-top">
+        <div class="floating switcher">
+          <button id="three" aria-pressed="true"><i data-icon="cube"></i>3D yard</button>
+          <button id="plan" aria-pressed="false"><i data-icon="diagram"></i>Track plan</button>
+        </div>
+        <div class="floating trio">
+          <button class="square" id="sound" title="Enable sound (M)" aria-pressed="false" aria-label="Sound"><i data-icon="mute"></i></button>
+          <button class="square" id="night" title="Night view (N)" aria-pressed="false" aria-label="Night view"><i data-icon="night"></i></button>
+          <button class="square" id="expand" title="Expand simulator (F)" aria-pressed="false" aria-label="Expand simulator"><i data-icon="expand"></i></button>
+        </div>
+      </div>
+      <div class="floating lens">
+        <button class="square" id="near" aria-label="Zoom in" title="Zoom in (+)"><i data-icon="plus"></i></button>
+        <button class="square" id="far" aria-label="Zoom out" title="Zoom out (-)"><i data-icon="minus"></i></button>
+        <button class="square" id="home" aria-label="Reset camera" title="Reset camera (0)"><i data-icon="focus"></i></button>
+      </div>
+      <div id="ownership" aria-label="Current lock holders"></div>
+      <div id="manual" class="floating" hidden>
+        <div class="section-line"><strong>Choose the next move</strong><button class="square" id="hideManual" aria-label="Close manual dispatch"><i data-icon="close"></i></button></div>
+        <div id="choices"></div>
+        <p id="manualHint"></p>
+      </div>
+      <div id="boot" role="status"><img width="54" height="54" src="data:image/svg+xml;base64,__MARK__" alt="">Starting Blood…</div>
+    </div>
+    <section class="timeline" aria-label="Trace playback">
+      <div class="now">
+        <div id="stepBadge" class="mono"></div>
+        <div id="event" aria-live="polite" aria-atomic="true"></div>
+        <button id="trace" title="Explore schedules and share replays">Schedules<i data-icon="down"></i></button>
+      </div>
+      <div id="rail">
+        <div id="markers" aria-hidden="true"></div>
+        <input type="range" id="scrub" min="0" max="8" step="1" value="0" aria-label="Move through the schedule">
+      </div>
+      <div class="player">
+        <button id="play" class="yellow"><i data-icon="play"></i>Play trace</button>
+        <button class="square" id="restart" aria-label="Restart trace" title="Restart trace (R)"><i data-icon="reset"></i></button>
+        <button class="square" id="prev" aria-label="Previous step" title="Previous step (←)"><i data-icon="prev"></i></button>
+        <button class="square" id="next" aria-label="Next step" title="Next step (→)"><i data-icon="next"></i></button>
+        <button id="speed" class="mono" aria-label="1× playback speed" title="Playback speed">1×</button>
+        <button id="dispatch" aria-expanded="false" aria-controls="manual" title="Choose the next move (D)"><i data-icon="signal"></i><span>Dispatch</span></button>
+        <button id="share" class="square" title="Copy a link to this exact step" aria-label="Share replay"><i data-icon="link"></i></button>
+      </div>
+    </section>
+  </section>
+  <aside aria-label="Scenario and proof">
+    <div class="case">
+      <div class="eyebrow"><span class="dot"></span>Control policy</div>
+      <div class="scenario">
+        <span id="title"></span><i data-icon="down"></i>
+        <select aria-label="Control policy" id="policy"></select>
+      </div>
+      <p id="description"></p>
+      <div class="fleet section-line">
+        <label>Trains</label>
+        <div id="fleet" role="group" aria-label="Number of trains">
+          <button aria-pressed="true">2</button><button aria-pressed="false">3</button><button aria-pressed="false">4</button>
+        </div>
+      </div>
+      <div id="rules" role="group" aria-label="Safeguards">
+        <button role="switch" aria-checked="false" data-bit="1">
+          <span>Recheck before granting</span><i></i>
+        </button>
+        <button role="switch" aria-checked="true" data-bit="2">
+          <span>Lock both ends together</span><i></i>
+        </button>
+        <button role="switch" aria-checked="true" data-bit="4">
+          <span>Wait for the tail to clear</span><i></i>
+        </button>
+      </div>
+      <button id="backToYard" class="secondary"><i data-icon="cube"></i>Return to simulator</button>
+    </div>
+    <section id="report" aria-label="Verification result">
+      <div class="section-line">
+        <div class="eyebrow" id="verification">Verification</div>
+        <button id="changeCase" class="quiet"><span></span><i data-icon="down"></i></button>
+        <button id="details" class="quiet">Proof details<i data-icon="right"></i></button>
+      </div>
+      <div id="verdict" role="status"></div>
+      <div id="stats"></div>
+      <div id="tally"></div>
+      <div class="guard">
+        <button id="guard" class="primary" aria-pressed="false"></button>
+        <p id="guardNote" aria-live="polite"></p>
+      </div>
+    </section>
+  </aside>
+</main>
+<dialog id="modal" aria-labelledby="dialogTitle">
+  <div class="modalHead">
+    <h2 id="dialogTitle"></h2>
+    <button id="close" class="square" aria-label="Close dialog" title="Close (Esc)"><i data-icon="close"></i></button>
+  </div>
+  <div id="content"></div>
+</dialog>
+<div id="toast" role="status" hidden></div>
+<noscript>This lab needs JavaScript and WebAssembly. The downloadable native program works without a browser.</noscript>
+<script>__SCRIPT__</script>
+</body>
+</html>

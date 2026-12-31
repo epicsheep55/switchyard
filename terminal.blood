@@ -1,0 +1,412 @@
+namespace switchyard
+
+@derive(cli.Command)
+@cli.Command(
+    name: "switchyard",
+    version: "1.0.0",
+    about: "Check every legal schedule for a railway bridge or ticket office.",
+    after_help: "Run with no arguments for a two-train race.\n\n  switchyard 2 0         Check all safeguards\n  switchyard --matrix 4  Compare every policy\n  switchyard --json 3 6  Export the graph and an example trace\n  switchyard 4 5 --pick conflict --rank 1143911\n  switchyard --tickets 3 1         Race three buyers for one seat\n  switchyard --tickets 3 1 --gate atomic --json\n\nThis miniature model is for learning only.",
+)
+priv struct CommandLine {
+    @cli.Command(help: "Write JSON. With --pick, emit an array of train IDs")
+    priv json: bool,
+    @cli.Command(help: "Compare all eight fault masks for N trains")
+    priv matrix: bool,
+    @cli.Command(help: "Compare naive and atomic sales for N buyers and SEATS")
+    priv tickets: bool,
+    @cli.Command(value_name: "POLICY", help: "Gate naive or atomic sales. A violation returns 3")
+    priv gate: Option<str>,
+    @cli.Command(value_name: "RESULT", help: "Replay a complete, conflict or deadlock schedule")
+    priv pick: Option<str>,
+    @cli.Command(value_name: "K", help: "Zero-based index within --pick, ordered by train ID (default 0)")
+    priv rank: Option<u64>,
+    @cli.Command(positional: true, value_name: "N", help: "Train count (2-4) or --tickets buyer count (2-5)")
+    priv count: Option<u64>,
+    @cli.Command(positional: true, value_name: "MASK_OR_SEATS", help: "Mask (1 stale + 2 split + 4 early) or --tickets seats (1-N)")
+    priv setting: Option<u64>,
+}
+
+/// Keep command validation independent of both the environment and the checker.
+priv struct Selection { priv outcome: Outcome, priv name: str, priv rank: u64 }
+
+@derive(Copy)
+priv enum TicketGate { Demo, Naive, Atomic }
+
+priv enum Invocation {
+    Tickets { buyers: u64, seats: u64, gate: TicketGate, json: bool },
+    Inspect { trains: u64, mask: u64, json: bool, pick: Option<Selection> = .None },
+    Matrix(u64),
+    Invalid(str),
+}
+
+priv fn CommandLine.request(c: CommandLine) -> Invocation {
+    if c.tickets {
+        if c.matrix || c.pick.is_some() || c.rank.is_some() {
+            return .Invalid("--tickets cannot be combined with --matrix, --pick or --rank")
+        }
+        let buyers = c.count ?? 0
+        if buyers < 2 || buyers > 5 { return .Invalid("--tickets requires 2 through 5 buyers") }
+        let seats = c.setting ?? 0
+        if seats < 1 || seats > buyers { return .Invalid("choose a seat count from 1 through $buyers") }
+        let gate = match c.gate {
+            .None => TicketGate.Demo,
+            .Some("naive") => TicketGate.Naive,
+            .Some("atomic") => TicketGate.Atomic,
+            _ => return .Invalid("--gate expects naive or atomic"),
+        }
+        return .Tickets { buyers, seats, gate, json: c.json }
+    }
+    if c.gate.is_some() { return .Invalid("--gate requires --tickets") }
+    let detailed = c.json || c.pick.is_some() || c.rank.is_some()
+    if c.matrix && (detailed || c.setting.is_some()) {
+        return .Invalid("--matrix takes only a train count")
+    }
+    if !c.matrix && !detailed && c.count.is_none() && c.setting.is_none() {
+        return .Inspect { trains: 2, mask: 1, json: false }
+    }
+    let trains = c.count ?? 0
+    if trains < 2 || trains > 4 { return .Invalid("choose a train count from 2 through 4") }
+    if c.matrix { return .Matrix(trains) }
+    let mask = c.setting ?? 8
+    if mask > 7 { return .Invalid("choose a fault mask from 0 through 7") }
+    if c.pick is .Some(name) {
+        let outcome = match name {
+            "complete" => Outcome.Complete,
+            "conflict" => Outcome.Conflict,
+            "deadlock" => Outcome.Deadlock,
+            _ => return .Invalid("--pick expects complete, conflict or deadlock"),
+        }
+        let pick = Selection { name: name.clone(), outcome, rank: c.rank ?? 0 }
+        return .Inspect { trains, mask, json: c.json, pick: .Some(pick) }
+    }
+    if c.rank.is_some() { return .Invalid("--rank requires --pick") }
+    .Inspect { trains, mask, json: c.json }
+}
+
+priv fn matrix(trains: u64) -> Option<str> {
+    let blank = std.text.Char(' ')
+    let out = "SWITCHYARD  /  $trains trains  /  8 policies\n\n"
+    out.push("MASK  SLE  SAFETY    PROGRESS  STATES  EDGES     CLEAR   CONFLICT   STUCK   CUT\n")
+    out.push(std.text.repeat("-", 79))
+    for mask in 0..8 {
+        let .Some(r) = analyze(trains, mask) else { return .None }
+        let s = if (mask & STALE) != 0 { "S" } else { "-" }
+        let l = if (mask & SPLIT) != 0 { "L" } else { "-" }
+        let e = if (mask & EARLY) != 0 { "E" } else { "-" }
+        out.push("\n   $mask  $s$l$e  ")
+        std.text.push_pad_end(mut out, r.safety, 10, blank)
+        std.text.push_pad_end(mut out, r.progress, 10, blank)
+        std.text.push_u64_pad_start(mut out, r.states.len(), 6, blank)
+        std.text.push_u64_pad_start(mut out, r.edges, 7, blank)
+        std.text.push_u64_pad_start(mut out, r.states[0].success, 10, blank)
+        std.text.push_u64_pad_start(mut out, r.states[0].failure, 11, blank)
+        std.text.push_u64_pad_start(mut out, r.states[0].stuck, 8, blank)
+        std.text.push_u64_pad_start(mut out, r.supervisor.cut, 6, blank)
+    }
+    out.push("\n\nS = stale check (1)    L = split locks (2)    E = early release (4)\n")
+    out.push("CLEAR, CONFLICT and STUCK count terminal schedules before supervision.\n")
+    out.push("CUT counts moves blocked by the supervisor in states that can still finish.\n")
+    out.push("Progress is skipped after a safety violation. Try switchyard $trains 1 to replay.\n")
+    .Some(out)
+}
+
+priv fn train_label(i: u64) -> str {
+    match i { 0 => "B1", 1 => "R2", 2 => "Y3", _ => "V4" }
+}
+
+priv fn holders(bits: u64) -> str {
+    if bits == 0 { return "-" }
+    let names: Vec<str> = []
+    for i in 0..4 {
+        if (bits & (1u64 << i)) != 0 { names.push(train_label(i)) }
+    }
+    std.text.join(names, "+")
+}
+
+/// The destination phase names the action that brought the train there.
+priv fn event_label(phase: u64) -> str {
+    match phase {
+        1 => "request",
+        2 => "check both ends",
+        3 => "grant access",
+        4 => "enter bridge",
+        5 => "nose out",
+        6 => "tail clear",
+        _ => "queued",
+    }
+}
+
+/// Follow the report's own edges. The first excluded move is the last decision
+/// where the controller could keep this prefix on a path to completion.
+priv fn replay(r: Report, trace: Vec<u64>, title: str) -> Option<str> {
+    let index = Map.new<u64, u64>()
+    for i in 0..r.states.len() { index.insert(r.states[i].id, i) }
+    let out = "$title  /  ${trace.len()} moves\n"
+    out.push("     Train     Move              West lock    East lock    On bridge\n")
+    let blank = std.text.Char(' ')
+    let row = 0u64
+    let remedy = ""
+    for k in 0..trace.len() {
+        let a = trace[k]
+        let .Some(id) = r.states[row].next.get_cloned(a) else { return .None }
+        if id < 0 { return .None }
+        let .Some(next) = index.lookup(id.to_u64()) else { return .None }
+        let guard = r.states[row].guard
+        let first_cut = remedy.is_empty() && (guard & (1u64 << a)) == 0
+        if first_cut {
+            if guard == 0 { return .None }
+            let safe = guard.trailing_zeros()
+            let action = event_label(r.states[row].phase[safe] + 1)
+            remedy = "\n* No completion remains after move ${k + 1}.\n"
+            remedy.push("  The supervisor holds ${train_label(a)} here. Try ${train_label(safe)} ($action).\n")
+        }
+        out.push(if first_cut { "* " } else { "  " })
+        std.text.push_u64_pad_start(mut out, k + 1, 2, std.text.Char('0'))
+        let direction = if a % 2 == 0 { "W>E" } else { "E>W" }
+        out.push(" ${train_label(a)} $direction    ")
+        row = next
+        std.text.push_pad_end(mut out, event_label(r.states[row].phase[a]), 18, blank)
+        std.text.push_pad_end(mut out, holders(r.states[row].west), 13, blank)
+        std.text.push_pad_end(mut out, holders(r.states[row].east), 13, blank)
+        out.push("${holders(r.states[row].aboard)}\n")
+    }
+    out.push(remedy)
+    .Some(out)
+}
+
+priv fn explain(r: Report, trace: Vec<u64>, title: str) -> Option<str> {
+    let policy: Vec<str> = []
+    if r.mask == 0 { policy.push("all safeguards") }
+    if (r.mask & STALE) != 0 { policy.push("stale check") }
+    if (r.mask & SPLIT) != 0 { policy.push("split locks") }
+    if (r.mask & EARLY) != 0 { policy.push("early release") }
+    let label = std.text.join(policy, " + ")
+    let out = "SWITCHYARD  /  ${r.trains} trains / mask ${r.mask}  /  $label\n\n"
+    out.push("Safety      ")
+    std.text.push_pad_end(mut out, r.safety, 12, std.text.Char(' '))
+    out.push(if r.safety == "proved" {
+        "At most one train occupies the bridge.\n"
+    } else {
+        "Two trains can occupy the bridge at once.\n"
+    })
+    out.push("Progress    ")
+    std.text.push_pad_end(mut out, r.progress, 12, std.text.Char(' '))
+    out.push(match r.progress {
+        "proved" => "Every train eventually clears the bridge.\n",
+        "violated" => "A schedule can end with trains stuck.\n",
+        _ => "The safety check found a conflict first.\n",
+    })
+    out.push("Graph       ${r.states.len()} states, ${r.edges} edges, ${r.checked} states seen by the safety check\n")
+    out.push("Schedules   ${r.states[0].success} clear, ${r.states[0].failure} conflict, ${r.states[0].stuck} deadlock\n\n")
+    let .Some(timeline) = replay(r, trace, title) else { return .None }
+    out.push(timeline)
+    let guard = r.supervisor
+    out.push("\nWith supervision  /  ${guard.cut} moves blocked  /  ${guard.states} states  /  ${guard.edges} edges\n")
+    out.push("Safety ${guard.safety}  /  Progress ${guard.progress}  /  All ${r.states[0].success} clear schedules retained\n")
+    .Some(out)
+}
+
+priv struct InvalidRank { priv message: str }
+
+/// A picked trace belongs to one outcome. The ordinary report still carries
+/// the checker's own witness, even when a user picks a different schedule.
+priv fn inspect(r: Report, json: bool, pick: Option<Selection>) -> Option<str> fails { InvalidRank } {
+    if pick is .Some(p) {
+        let count = suffixes(r.states[0], p.outcome)
+        if count == 0 { fail InvalidRank { message: "this policy has no ${p.name} schedules" } }
+        if p.rank >= count {
+            fail InvalidRank { message: "choose a ${p.name} rank from 0 through ${count - 1}" }
+        }
+        let .Some(path) = unrank(r, p.outcome, p.rank) else { return .None }
+        let trace = path.map { id => id.to_u64() }
+        if json { return .Some("${std.json.encode<Vec<u64>>(trace)}\n") }
+        return explain(r, trace, "Selected ${p.name}  /  rank ${p.rank} (0-based)  /  $count schedules")
+    }
+    if json { return .Some("${std.json.encode<Report>(r)}\n") }
+    let title = if r.safety == "violated" {
+        "Shortest conflict"
+    } else if r.progress == "violated" {
+        "Shortest deadlock"
+    } else {
+        "Example crossing"
+    }
+    explain(r, r.trace, title)
+}
+
+
+/// Require a verdict from both checks. The default demo then succeeds.
+/// A selected gate additionally requires its policy to pass.
+priv fn TicketGate.status(gate: TicketGate, naive: str, atomic: str) -> u8 {
+    if naive != "proved" && naive != "violated" { return 1 }
+    if atomic != "proved" && atomic != "violated" { return 1 }
+    match gate {
+        .Naive if naive == "violated" => 3,
+        .Atomic if atomic == "violated" => 3,
+        _ => 0,
+    }
+}
+
+priv fn ticket_counts(mut out: str, name: str, c: TicketCase) {
+    let blank = std.text.Char(' ')
+    std.text.push_pad_end(mut out, name, 10, blank)
+    std.text.push_pad_end(mut out, c.safety, 10, blank)
+    std.text.push_u64_pad_start(mut out, c.checked, 7, blank)
+    std.text.push_u64_pad_start(mut out, c.states, 9, blank)
+    std.text.push_u64_pad_start(mut out, c.edges, 9, blank)
+    std.text.push_u64_pad_start(mut out, c.success, 15, blank)
+    std.text.push_u64_pad_start(mut out, c.failure, 12, blank)
+    out.push("\n")
+}
+
+priv fn ticket_event(mut out: str, event: TicketEvent) {
+    let blank = std.text.Char(' ')
+    std.text.push_pad_end(mut out, event.operation, 9, blank)
+    std.text.push_pad_start(mut out, "${event.remaining}", 7, blank)
+    std.text.push_u64_pad_start(mut out, event.sold, 7, blank)
+}
+
+/// Both columns follow the same buyer order. An oversell ends this replay
+/// immediately, even if the atomic office still has unresolved buyers.
+priv fn ticket_text(r: TicketReport, gate: TicketGate, status: u8) -> Option<str> {
+    let seats = if r.seats == 1 { "1 seat" } else { "${r.seats} seats" }
+    let out = "SWITCHYARD  /  Ticket office  /  ${r.buyers} buyers  /  $seats\n\n"
+    out.push("POLICY    SAFETY       SEEN   STATES    EDGES   WITHIN LIMIT    OVERSELL\n")
+    ticket_counts(mut out, "Naive", r.naive)
+    ticket_counts(mut out, "Atomic", r.atomic)
+    out.push("SEEN counts states discovered by the safety check.\n")
+    out.push("The last two columns count schedules ending at completion or oversell.\n\n")
+    let title = if r.naive.failure > 0 { "Shortest oversell" } else { "Complete sale" }
+    out.push("$title  /  ${r.trace.len()} steps  /  identical buyer order\n")
+    out.push("              NAIVE                       ATOMIC\n")
+    out.push("STEP  BUYER   ACTION      LEFT   SOLD     ACTION      LEFT   SOLD\n")
+    if r.trace.len() != r.naive.replay.len() || r.trace.len() != r.atomic.replay.len() {
+        return .None
+    }
+    for i in 0..r.trace.len() {
+        let buyer = r.trace[i]
+        if r.naive.replay[i].buyer != buyer || r.atomic.replay[i].buyer != buyer { return .None }
+        out.push(if r.naive.replay[i].remaining < 0 { "* " } else { "  " })
+        std.text.push_u64_pad_start(mut out, i + 1, 2, std.text.Char('0'))
+        out.push("    ${buyer + 1}     ")
+        ticket_event(mut out, r.naive.replay[i])
+        out.push("     ")
+        ticket_event(mut out, r.atomic.replay[i])
+        out.push("\n")
+    }
+    if r.naive.failure > 0 {
+        out.push("\n* The last buyer saw an available seat earlier. The atomic check finds none.\n")
+    }
+    match gate {
+        .Demo => (),
+        .Naive => out.push("\nGate naive  /  ${r.naive.safety}  /  exit $status\n"),
+        .Atomic => out.push("\nGate atomic  /  ${r.atomic.safety}  /  exit $status\n"),
+    }
+    .Some(out)
+}
+
+/// Demos print counterexamples and succeed. A failing --gate still emits
+/// the report (including JSON) so CI can archive it with the exit status.
+priv fn dispatch() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args: CommandLine = try {
+        cli.try_parse_env_as<CommandLine>("switchyard", "")?
+    } catch {
+        u => return cli.report(u),
+    }
+    let status = 0u8
+    let result: Option<str> = match args.request() {
+        .Invalid(message) => {
+            std.sys.Stdio.eprintln("switchyard: $message. See switchyard --help.")
+            return 2
+        },
+        .Matrix(trains) => matrix(trains),
+        .Tickets { buyers, seats, gate, json } => {
+            if check_tickets(buyers, seats) is .Some(r) {
+                status = gate.status(r.naive.safety, r.atomic.safety)
+                if status == 1 { .None }
+                else if json { .Some("${std.json.encode<TicketReport>(r)}\n") }
+                else { ticket_text(r, gate, status) }
+            } else {
+                .None
+            }
+        },
+        .Inspect { trains, mask, json, pick } => {
+            if analyze(trains, mask) is .Some(r) {
+                inspect(r, json, pick) catch {
+                    InvalidRank { message } => {
+                        std.sys.Stdio.eprintln("switchyard: $message.")
+                        return 2
+                    },
+                }
+            } else {
+                .None
+            }
+        },
+    }
+    let .Some(out) = result else {
+        std.sys.Stdio.eprintln("switchyard: the checker could not complete this analysis.")
+        return 1
+    }
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(out)?
+    status
+}
+
+test "terminal selects an example, a JSON case or an eight-policy comparison" {
+    assert cli.parse<CommandLine>([])?.request() is .Inspect { trains: 2, mask: 1, json: false, pick: .None }
+    assert cli.parse<CommandLine>(["--json", "4", "0"])?.request() is .Inspect { trains: 4, mask: 0, json: true, pick: .None }
+    assert cli.parse<CommandLine>(["--matrix", "3"])?.request() is .Matrix(3)
+}
+
+test "terminal rejects mixed modes, incomplete cases and out-of-range inputs" {
+    for line in ["--json --matrix 3", "--matrix 3 0", "--json", "2", "1 0", "5 1", "2 8", "2 1 --pick x", "2 1 --rank 3"] {
+        assert cli.parse<CommandLine>(line.split(" "))?.request() is .Invalid(_)
+    }
+}
+
+test "terminal distinguishes a free end from a multiply-owned end" {
+    assert holders(0) == "-"
+    assert holders(3) == "B1+R2"
+    assert holders(12) == "Y3+V4"
+}
+
+test "terminal picks zero-based ranks and keeps a schedule separate from a verdict" {
+    let input = cli.parse<CommandLine>(["2", "2", "--pick", "deadlock", "--rank", "3", "--json"])?
+    let assert .Inspect { trains, mask, json, pick } = input.request()
+    let assert .Some(r) = analyze(trains, mask)
+    let assert .Some(s) = inspect(r, json, pick)?
+    assert s == "[1,1,0]\n"
+    assert r.trace.len() == 2
+}
+
+test "terminal refuses the first rank past the selected outcome" {
+    let assert .Some(r) = analyze(2, 2)
+    let pick = Selection { name: "deadlock", outcome: .Deadlock, rank: 4 }
+    assert (try inspect(r, true, .Some(pick))).is_err()
+}
+
+test "terminal accepts a ticket comparison or an explicit policy gate" {
+    let demo = cli.parse<CommandLine>(["--tickets", "2", "1"])?
+    assert demo.request() is .Tickets { buyers: 2, seats: 1, gate: .Demo, json: false }
+    let gated = cli.parse<CommandLine>(["--json", "--tickets", "5", "5", "--gate", "atomic"])?
+    assert gated.request() is .Tickets { buyers: 5, seats: 5, gate: .Atomic, json: true }
+}
+
+test "terminal isolates ticket arguments from railway dispatch" {
+    for line in [
+        "--tickets", "--tickets 2", "--tickets 1 1", "--tickets 6 1", "--tickets 2 0",
+        "--tickets 2 3", "--tickets 2 1 --gate bad", "--gate naive 2 1", "--tickets --matrix 3 2",
+        "--tickets 3 2 --pick conflict", "--tickets 3 2 --rank 0",
+    ] {
+        assert cli.parse<CommandLine>(line.split(" "))?.request() is .Invalid(_)
+    }
+}
+
+test "terminal ticket gates return 3 only for the selected violation" {
+    let assert .Some(r) = check_tickets(2, 1)
+    assert TicketGate.Demo.status(r.naive.safety, r.atomic.safety) == 0
+    assert TicketGate.Naive.status(r.naive.safety, r.atomic.safety) == 3
+    assert TicketGate.Atomic.status(r.naive.safety, r.atomic.safety) == 0
+    assert TicketGate.Naive.status("proved", "proved") == 0
+    assert TicketGate.Atomic.status("proved", "unknown") == 1
+    let assert .Some(text) = ticket_text(r, .Naive, 3)
+    assert text.contains("-1") && text.contains("reject") && text.contains("exit 3")
+}

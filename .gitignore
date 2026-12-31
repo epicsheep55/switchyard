@@ -1,0 +1,15 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/switchyard
+/node_modules/
+/build/
+/dist/
+/.venv/
+__pycache__/
+*.pyc

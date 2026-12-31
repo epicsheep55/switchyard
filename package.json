@@ -1,0 +1,30 @@
+{
+  "name": "switchyard-blood",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "A miniature railway with an executable Blood proof lab",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "web": "node scripts/build.mjs --web-only",
+    "test": "node --test tests/*.test.mjs",
+    "verify": "node scripts/verify.mjs",
+    "verify:browser": "node scripts/verify.mjs --browser",
+    "verify:all": "node scripts/verify.mjs --browser --sqlite",
+    "test:browser": "node tests/browser.mjs",
+    "results": "node scripts/results.mjs --write",
+    "format": "prettier --write web/*.js web/*.css tests/*.mjs scripts/*.mjs",
+    "format:check": "prettier --check web/*.js web/*.css tests/*.mjs scripts/*.mjs"
+  },
+  "dependencies": {
+    "@fontsource-variable/manrope": "6.0.0",
+    "@fontsource/ibm-plex-mono": "6.0.2",
+    "three": "0.188.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "playwright-core": "1.66.1",
+    "prettier": "3.10.3"
+  }
+}

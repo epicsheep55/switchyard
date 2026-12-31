@@ -1,0 +1,158 @@
+namespace switchyard
+
+/// Train IDs index phase and next. A negative destination means "not enabled".
+/// The three path counts include the empty suffix at their matching terminal.
+/// guard is a bitset of actions with at least one successful continuation.
+@derive(std.Json)
+priv struct Node {
+    priv id: u64,
+    priv phase: Vec<u64>,
+    priv next: Vec<i64>,
+    priv status: str,
+    priv west: u64,
+    priv east: u64,
+    priv aboard: u64,
+    priv success: u64 = 0,
+    priv failure: u64 = 0,
+    priv stuck: u64 = 0,
+    priv guard: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct Supervisor {
+    priv safety: str,
+    priv progress: str,
+    priv states: u64,
+    priv edges: u64,
+    priv cut: u64,
+}
+
+@derive(std.Json)
+priv struct Report {
+    priv version: u64 = 1,
+    priv trains: u64,
+    priv mask: u64,
+    priv safety: str,
+    priv progress: str,
+    priv checked: u64,
+    priv edges: u64,
+    priv trace: Vec<u64>,
+    priv states: Vec<Node>,
+    priv supervisor: Supervisor,
+}
+
+/// Every edge increments exactly one phase. Thus breadth-first order is
+/// topological. Add the number of continuations, not just the number of sinks.
+/// Even the unrestricted 24! / (6!)^4 interleavings fit in u64.
+priv fn count_paths(mut rows: Vec<Node>, by_key: Vec<u64>) -> bool {
+    for k in 0..rows.len() {
+        let i = rows.len() - k - 1
+        let row = rows[i].clone()
+        if row.status == "complete" { row.success = 1 }
+        if row.status == "conflict" { row.failure = 1 }
+        if row.status == "deadlock" { row.stuck = 1 }
+        for a in 0..row.next.len() {
+            let key = row.next[a]
+            if key < 0 { continue }
+            let j = by_key[key.to_u64()]
+            // Refuse a partial graph or any violation of the DAG assumption.
+            if j <= i || j >= rows.len() { return false }
+            if rows[j].success > 0 { row.guard |= 1u64 << a }
+            row.success += rows[j].success
+            row.failure += rows[j].failure
+            row.stuck += rows[j].stuck
+        }
+        rows[i] = row
+    }
+    rows.len() > 0 && rows[0].success > 0
+}
+
+/// Keep *all* actions whose target admits a complete schedule. Then run
+/// verify again with that table installed. A positive count alone would
+/// only prove that some schedule gets through, not that all of them do.
+priv fn supervise(line: Line, rows: Vec<Node>) -> Option<Supervisor> {
+    let permit = Vec.filled(7 * unit(line.trains - 1), 0u64)
+    let viable = 0u64
+    let cut = 0u64
+    for row in rows {
+        permit[row.id] = row.guard
+        if row.success == 0 { continue }
+        viable += 1
+        for i in 0..line.trains {
+            if row.next[i] >= 0 && (row.guard & (1u64 << i)) == 0 {
+                cut += 1
+            }
+        }
+    }
+    let spec = verify.spec<Machine, State, u64>(Machine { line, enforce: true, permit })
+    let checked = spec.try_explore(.{ name: "supervised" })
+    if !checked.space.is_exhausted() || checked.space.states_len() != viable { return .None }
+    let .Proved { stats: .Graph { states, edges, .. } } = checked.verdict else { return .None }
+    let live: verify.Proof<u64> = spec.try_liveness(checked.space, .{ name: "supervised arrival" })
+    let .Proved { .. } = live else { return .None }
+    .Some(Supervisor { safety: "proved", progress: "proved", states, edges, cut })
+}
+
+/// Fail closed on a limit, an unknown result, or a mismatch between the
+/// checker and our exact path census. A truncated search never becomes a pass.
+priv fn analyze(trains: u64, mask: u64) -> Option<Report> {
+    if trains < 2 || trains > 4 || mask > 7 { return .None }
+    let line = Line { trains, mask }
+    let checked = verify.spec<Machine, State, u64>(Machine { line, enforce: true })
+        .try_explore(.{ name: "exclusive occupancy" })
+    let graph = verify.spec<Machine, State, u64>(Machine { line, enforce: false })
+    let full = graph.try_explore(.{ name: "all outcomes" })
+    if !full.space.is_exhausted() { return .None }
+    let .Proved { .. } = full.verdict else { return .None }
+    let size = full.space.states_len()
+    let rows: Vec<Node> = []
+    let by_key = Vec.filled(7 * unit(trains - 1), size)
+    let first_deadlock = size
+    let finish = size
+    for i in 0..size {
+        let .Some(state) = full.space.get_cloned(i) else { return .None }
+        let row = describe(line, state)
+        if row.status == "complete" { finish = i }
+        if row.status == "deadlock" && first_deadlock == size { first_deadlock = i }
+        by_key[state.key] = i
+        rows.push(row)
+    }
+    if finish == size || !count_paths(mut rows, by_key) { return .None }
+    let safety = "proved"
+    let progress = "skipped"
+    let trace: Vec<u64> = []
+    match checked.verdict {
+        .Violated { witness: .Trace { steps, .. }, .. } => {
+            if rows[0].failure == 0 { return .None }
+            safety = "violated"
+            trace = steps
+        },
+        .Proved { .. } => {
+            if rows[0].failure != 0 { return .None }
+            let live: verify.Proof<u64> = graph.try_liveness(full.space, .{ name: "arrival" })
+            let target = finish
+            match live {
+                .Proved { .. } => {
+                    if rows[0].stuck != 0 { return .None }
+                    progress = "proved"
+                },
+                .Violated { witness: .Lasso { .. }, .. } => {
+                    if rows[0].stuck == 0 || first_deadlock == size { return .None }
+                    progress = "violated"
+                    target = first_deadlock
+                },
+                _ => return .None,
+            }
+            // An SCC witness may choose a later sink. The first BFS sink of
+            // this kind has a shortest prefix, which is clearer to replay.
+            let id: verify.StateId = std.arena.Ordinal.of(target)
+            trace = full.space.trace(id)
+        },
+        _ => return .None,
+    }
+    let .Some(supervisor) = supervise(line, rows) else { return .None }
+    .Some(Report {
+        trains, mask, safety, progress, trace, supervisor,
+        checked: checked.space.states_len(), edges: full.space.generated_edges(), states: rows,
+    })
+}

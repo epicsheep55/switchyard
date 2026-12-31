@@ -1,0 +1,53 @@
+namespace switchyard
+
+test "safe controller admits every arrival" {
+    let assert .Some(r) = analyze(2, 0)
+    assert r.safety == "proved" && r.progress == "proved"
+    assert r.trace.len() == 12
+    assert r.states[0].success == 26
+    assert r.supervisor.cut == 0
+}
+
+test "stale snapshot has an eight-step counterexample" {
+    let assert .Some(r) = analyze(2, 1)
+    assert r.safety == "violated" && r.progress == "skipped"
+    assert r.trace.len() == 8
+    assert r.states[0].failure == 84
+    assert r.supervisor.cut > 0
+}
+
+test "split locks deadlock after just two requests" {
+    let assert .Some(r) = analyze(2, 2)
+    assert r.safety == "proved" && r.progress == "violated"
+    assert r.trace.len() == 2
+    assert r.states[0].stuck == 4
+}
+
+test "an unfinished or truncated search must not become a proof" {
+    let line = Line { trains: 4, mask: STALE }
+    let spec = verify.spec<Machine, State, u64>(Machine { line, enforce: true })
+    let early = spec.try_explore(.{ name: "too shallow", max_depth: .Some(7) })
+    assert early.verdict is .Bounded { .. }
+    assert !early.space.is_exhausted()
+    let exact = spec.try_explore(.{ name: "complete check" })
+    verify.breaks("removed commit check", exact.verdict,
+        op: .Some("exclusive"), kind: .Some(.Custom("double_occupancy"))).assert_caught()
+}
+
+test "one policy can produce both a conflict and a deadlock" {
+    let assert .Some(r) = analyze(4, SPLIT | EARLY)
+    assert r.safety == "violated" && r.progress == "skipped"
+    assert r.states[0].failure == 52
+    assert r.states[0].stuck == 74
+    assert r.states[0].success == 168
+    assert r.trace.len() == 9
+    assert r.supervisor.safety == "proved" && r.supervisor.progress == "proved"
+}
+
+test "the ABI rejects invalid parameters without writing the destination" {
+    let bytes = Vec.filled(8, 213u8)
+    assert run_abi(5, 0, mut bytes) == 0
+    assert run_abi(2, 8, mut bytes) == 0
+    assert run_abi(2, 1, mut bytes) > 8
+    for b in bytes { assert b == 213u8 }
+}

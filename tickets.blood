@@ -1,0 +1,225 @@
+namespace switchyard
+
+/// The ticket office is a second resource on the same railway. In this model
+/// a sale is permanent. A sale and its ledger row commit in one atomic step.
+/// The SELECT that preceded it is a different step on a different snapshot.
+@derive(Copy)
+priv struct Office {
+    priv buyers: u64,
+    priv seats: u64,
+    priv atomic: bool,
+    priv enforce: bool,
+}
+
+/// Each bit belongs to one buyer. Only a pending request retains its earlier
+/// observation. The controller consults just the predicate "stock > 0", so
+/// the exact snapshot value can be forgotten without changing any decision.
+@derive(Copy, Eq, Hash)
+priv struct Book {
+    priv pending: u64 = 0,
+    priv positive: u64 = 0,
+    priv sold: u64 = 0,
+    priv refused: u64 = 0,
+}
+
+priv fn Office.terminal(m: Office, b: Book) -> bool {
+    b.sold.popcount() > m.seats || (b.sold | b.refused).popcount() == m.buyers
+}
+
+priv fn Office.enabled(m: Office, b: Book, buyer: u64) -> bool {
+    buyer < m.buyers && !m.terminal(b) && ((b.sold | b.refused) & (1u64 << buyer)) == 0
+}
+
+priv fn Office.apply(m: Office, b: Book, buyer: u64) -> Option<Book> {
+    if !m.enabled(b, buyer) { return .None }
+    let bit = 1u64 << buyer
+    let available = b.sold.popcount() < m.seats
+    let after = b
+    if (b.pending & bit) == 0 {
+        after.pending |= bit
+        if available { after.positive |= bit }
+    } else {
+        let observed = (b.positive & bit) != 0
+        after.pending ^= bit
+        if observed { after.positive ^= bit }
+        if observed && (!m.atomic || available) {
+            after.sold |= bit
+        } else {
+            after.refused |= bit
+        }
+    }
+    .Some(after)
+}
+
+impl verify.Model<Book, u64> for Office {
+    fn init(_m: Self, mut out: Vec<Book>) { out.push(Book {}) }
+    fn actions(m: Self, b: Book, mut out: Vec<u64>) {
+        for i in 0..m.buyers {
+            if m.enabled(b, i) { out.push(i) }
+        }
+    }
+    fn step(m: Self, b: Book, i: u64) -> Option<Book> { m.apply(b, i) }
+    fn check(m: Self, b: Book, mut broken: Vec<verify.FailureId>) {
+        if m.enforce && b.sold.popcount() > m.seats {
+            broken.push(verify.FailureId.invariant("stock", .Custom("oversold")))
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct TicketEvent {
+    priv buyer: u64,
+    priv operation: str,
+    priv remaining: i64,
+    priv sold: u64,
+}
+
+@derive(std.Json)
+priv struct TicketCase {
+    priv safety: str,
+    priv checked: u64,
+    priv states: u64,
+    priv edges: u64,
+    priv success: u64,
+    priv failure: u64,
+    priv replay: Vec<TicketEvent> = [],
+}
+
+@derive(std.Json)
+priv struct TicketReport {
+    priv version: u64 = 1,
+    priv buyers: u64,
+    priv seats: u64,
+    priv trace: Vec<u64>,
+    priv naive: TicketCase,
+    priv atomic: TicketCase,
+}
+
+/// Count incoming histories in BFS order. The two actions per buyer strictly
+/// increase pending.popcount + 2 * resolved.popcount, even when a sale fails.
+/// We stop counting each offending history at its first negative balance.
+priv fn Office.explore(m: Office) -> Option<(TicketCase, Vec<u64>)> {
+    let result = verify.spec<Office, Book, u64>(m).try_explore(.{ name: "ticket inventory" })
+    let data = Office { buyers: m.buyers, seats: m.seats, atomic: m.atomic, enforce: false }
+    let full = verify.spec<Office, Book, u64>(data).try_explore(.{ name: "sales census" })
+    if !full.space.is_exhausted() { return .None }
+    let .Proved { .. } = full.verdict else { return .None }
+    let paths = Map.new<Book, u64>()
+    paths.insert(Book {}, 1)
+    let success = 0u64
+    let failure = 0u64
+    let states = full.space.states_len()
+    let first = states
+    for i in 0..states {
+        let .Some(b) = full.space.get_cloned(i) else { return .None }
+        let .Some(count) = paths.lookup(b) else { return .None }
+        if m.terminal(b) {
+            if b.sold.popcount() > m.seats {
+                failure += count
+            } else {
+                // All buyers resolve. A controller that simply refuses every
+                // booking would violate this independent completion check.
+                if b.sold.popcount() != m.seats { return .None }
+                if first == states { first = i }
+                success += count
+            }
+            continue
+        }
+        for j in 0..m.buyers {
+            if m.apply(b, j) is .Some(next) {
+                let before = paths.lookup(next) ?? 0
+                paths.insert(next, count + before)
+            }
+        }
+    }
+    if first == states { return .None }
+    let safety = "proved"
+    let trace: Vec<u64> = []
+    match result.verdict {
+        .Proved { .. } => {
+            if failure != 0 { return .None }
+            let id: verify.StateId = std.arena.Ordinal.of(first)
+            trace = full.space.trace(id)
+        },
+        .Violated { witness: .Trace { steps, .. }, .. } => {
+            if failure == 0 { return .None }
+            safety = "violated"
+            trace = steps
+        },
+        _ => return .None,
+    }
+    let summary = TicketCase {
+        safety, success, failure, states,
+        edges: full.space.generated_edges(), checked: result.space.states_len(),
+    }
+    .Some((summary, trace))
+}
+
+priv fn Office.replay(m: Office, trace: Vec<u64>) -> Option<Vec<TicketEvent>> {
+    let log: Vec<TicketEvent> = []
+    let b = Book {}
+    for buyer in trace {
+        let .Some(after) = m.apply(b, buyer) else { return .None }
+        let operation = if after.sold != b.sold { "book" }
+            else if after.refused != b.refused { "reject" }
+            else { "read" }
+        let sold = after.sold.popcount()
+        log.push(TicketEvent { buyer, operation, sold, remaining: m.seats.to_i64() - sold.to_i64() })
+        b = after
+    }
+    .Some(log)
+}
+
+/// Hold the request order fixed between the two implementations. The guarded
+/// replay may only be a prefix. Its proof covers all complete schedules.
+priv fn check_tickets(buyers: u64, seats: u64) -> Option<TicketReport> {
+    if buyers < 2 || buyers > 5 || seats < 1 || seats > buyers { return .None }
+    let stale = Office { buyers, seats, atomic: false, enforce: true }
+    let guarded = Office { buyers, seats, atomic: true, enforce: true }
+    let .Some((naive, trace)) = stale.explore() else { return .None }
+    let .Some((atomic, _other)) = guarded.explore() else { return .None }
+    let .Some(before) = stale.replay(trace) else { return .None }
+    let .Some(after) = guarded.replay(trace) else { return .None }
+    naive.replay = before
+    atomic.replay = after
+    .Some(TicketReport { buyers, seats, trace, naive, atomic })
+}
+
+@export("yard_tickets")
+pub fn ticket_abi(buyers: u32, seats: u32, mut out: [u8]) -> u32 {
+    let .Some(report) = check_tickets(buyers.to_u64(), seats.to_u64()) else { return 0 }
+    let json = std.json.encode<TicketReport>(report)
+    if out.len() >= json.len() {
+        let _ = std.slice.copy_bytes(mut out, json)
+    }
+    json.len().to_u32()
+}
+
+test "same two connections, different last-seat decisions" {
+    let assert .Some(r) = check_tickets(2, 1)
+    assert r.trace.len() == 4
+    assert r.naive.failure == 4 && r.naive.success == 2
+    assert r.atomic.failure == 0 && r.atomic.success == 6
+    assert r.naive.replay[3].remaining == -1
+    assert r.atomic.replay[3].remaining == 0
+    assert r.atomic.replay[3].operation == "reject"
+}
+
+test "a stale read needs at least one buyer more than there are seats" {
+    for n in 2..6 {
+        for seats in 1..(n + 1) {
+            let assert .Some(r) = check_tickets(n, seats)
+            assert (r.naive.failure > 0) == (n > seats)
+            assert r.trace.len() == 2 * (if n > seats { seats + 1 } else { n })
+            assert r.atomic.safety == "proved" && r.atomic.failure == 0
+            let size = match n { 2 => 6u64, 3 => 90u64, 4 => 2520u64, _ => 113400u64 }
+            assert r.atomic.success == size
+        }
+    }
+}
+
+test "invalid ticket bounds have no report" {
+    assert check_tickets(2, 0) is .None
+    assert check_tickets(6, 1) is .None
+    assert check_tickets(3, 4) is .None
+}
